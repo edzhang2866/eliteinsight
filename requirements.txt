@@ -1,0 +1,5 @@
+streamlit==1.58.0
+catboost==1.2.10
+pandas==3.0.1
+numpy==2.0.2
+huggingface_hub==1.24.0
