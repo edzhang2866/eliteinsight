@@ -76,7 +76,7 @@ def get_llm_client():
         pass
     if not token:
         return None
-    return InferenceClient(model=MODEL_ID, provider="auto",
+    return InferenceClient(model=MODEL_ID, provider="featherless-ai",
                            token=token, timeout=LLM_TIMEOUT_S)
 
 
