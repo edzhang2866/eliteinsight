@@ -64,9 +64,12 @@ def get_client():
 
 
 def _is_dev():
-    """Developer view: DEV_MODE secret (local PC) or a logged-in viewer whose
-    Streamlit account email matches the DEV_EMAIL secret (cloud)."""
+    """Developer view: DEV_MODE secret (local PC), a matching DEV_EMAIL for a
+    logged-in viewer, or a DEV_KEY passed in the URL (?dev=...)."""
     if st.secrets.get("DEV_MODE", False):
+        return True
+    dev_key = st.secrets.get("DEV_KEY", "")
+    if dev_key and st.query_params.get("dev") == dev_key:
         return True
     dev_email = st.secrets.get("DEV_EMAIL", "")
     try:
