@@ -1,56 +1,46 @@
 """
-EliteInSight — Streamlit chatbot prototype (v5).
+EliteInSight — Streamlit prototype (v6).
 
-v5 changes:
-  - Title/branding standardized to "EliteInSight".
-  - Team selectbox accepts free-typed teams (accept_new_options). Unrecognized
-    teams leave League/Level/Team Score blank for the user to fill; the model
-    still maps unseen teams to OTHER in build_feature_row.
-  - Season stats entered as totals (goals, assists, PIM) and converted to
-    per-game behind the scenes using games played.
-  - Height accepts cm or feet/inches (converted to cm for the model).
-  - L-SCORE derivation caption removed (still computed and used).
-  - Team Score help text rewritten (MyHockeyRankings guidance).
-  - LLM toggle label no longer names a model.
-  - Developer detail expander gated behind DEV_MODE / DEV_EMAIL secrets.
+v6 changes:
+  - Three pages driven by st.session_state["page"]: landing -> input -> results.
+  - Landing page: logo (logo.png next to app.py if present), tagline,
+    "Analyze My Season" button, three feature cards, disclaimer, contact link.
+  - Input page: button renamed "Analyze My Season"; Team Score help has an
+    active MyHockeyRankings link.
+  - Results page: visual layout (primary pathway, profile card, strongest
+    asset / key performance / next step cards, pathway comparison bars with no
+    percentages, top contributing factors) with the written read in an
+    expander. All card text is rule-computed via llm_explain.result_facts —
+    the same verified facts that feed the LLM.
+  - Ask EliteInSight: follow-up Q&A grounded in the same facts block
+    (llm_explain.answer_followup), with suggested questions.
 
-v4 changes:
-  - LLM-written explanations via the Hugging Face Inference API
-    (llm_explain.py). Rule-based templates remain as the always-on fallback
-    (LLM error, timeout, bad output, guard tier).
-  - Artifacts path made absolute (relative to app.py) so the app can't load a
-    stale deploy_artifacts from a different working directory.
-
-v3 changes:
-  - L-SCORE now comes from the Level_and_Competitive_Score.xlsx chart, keyed on
-    the selected Level (normalized matching, so "US Jr1" == "US JR1"). Dataset
-    league/level lookups remain only as fallbacks. myhockeyrankings-average
-    column in the sheet is deliberately ignored.
-  - Excel chart levels are merged into the Level dropdown so all 16 are
-    selectable even if a label is absent from the training data.
-
-v2 changes:
-  - Team dropdown lists EVERY team from the raw dataset (pre-collapse), not
-    just the post-collapse model vocab. Unseen teams still map to OTHER for
-    inference (handled in build_feature_row).
-  - Selecting a known team auto-narrows League and Level to what that team
-    actually played in the data, and auto-fills Team Score.
-  - st.form removed: forms don't rerun on widget change, which would break
-    the cascading Team -> League -> Level behavior.
+v5: EliteInSight branding, free-typed teams, totals input, cm/ft-in height,
+    developer view gated by DEV_MODE / DEV_KEY / DEV_EMAIL secrets.
+v4: LLM explanations via Hugging Face Inference API; absolute artifacts path.
+v3: L-SCORE from the level chart; all chart levels selectable.
+v2: full team list with cascading League/Level; no st.form.
 
 Run:  streamlit run app.py
 """
 
+import calendar
 import time
 from pathlib import Path
 
 import streamlit as st
 
 from explain import (build_feature_row, generate_player_report, load_artifacts,
-                     predict_with_shap, PATHWAY)
-from llm_explain import generate_llm_explanation, get_llm_client, MODEL_ID
+                     predict_with_shap, PATHWAY, CLEAR_LEAN)
+from llm_explain import (generate_llm_explanation, get_llm_client, MODEL_ID,
+                         result_facts, answer_followup)
 
-st.set_page_config(page_title="EliteInSight", page_icon="🏒", layout="centered")
+APP_NAME = "EliteInSight"
+CONTACT_EMAIL = "eliteinsight@gmail.com"
+LOGO = Path(__file__).parent / "logo.png"
+N_PLAYERS = "3,812"
+
+st.set_page_config(page_title=APP_NAME, page_icon="🏒", layout="centered")
 
 
 @st.cache_resource(show_spinner="Loading model...")
@@ -64,8 +54,8 @@ def get_client():
 
 
 def _is_dev():
-    """Developer view: DEV_MODE secret (local PC), a matching DEV_EMAIL for a
-    logged-in viewer, or a DEV_KEY passed in the URL (?dev=...)."""
+    """Developer view: DEV_MODE secret (local PC), a DEV_KEY passed in the URL
+    (?dev=...), or a logged-in viewer whose email matches DEV_EMAIL."""
     if st.secrets.get("DEV_MODE", False):
         return True
     dev_key = st.secrets.get("DEV_KEY", "")
@@ -90,6 +80,30 @@ LEVEL_SCORE = {
 }
 OTHER = "Other / not listed"
 
+# Human-readable names for model features (results page only)
+FEATURE_LABEL = {
+    "Level": "Level of play", "League (17, per-game)": "League quality",
+    "Team (17, per-game)": "Team", "Team Score": "Team strength",
+    "Competition Score": "Competition strength", "L-SCORE": "League tier",
+    "Prod_x_Comp": "Production vs. competition",
+    "G/GP (17)": "Goals per game", "A/GP (17)": "Assists per game",
+    "TP/GP (17)": "Points per game", "GP (17)": "Games played",
+    "PIM/GP (17)": "Penalty minutes", "Height_cm": "Height",
+    "Birth_Month": "Birth month", "ForwardPos": "Position", "Shoots": "Shoots",
+    "Nation": "Nation", "Birth_Country": "Birth country",
+}
+STRENGTH_TITLE = {
+    "production": "Scoring Production", "durability": "Full Season Played",
+    "discipline": "Discipline", "environment": "Elite Development Environment",
+    "program": "Strong Program",
+}
+SUGGESTED_QUESTIONS = [
+    "What does this pathway mean?",
+    "How can I improve my chances?",
+    "What leagues should I target next?",
+    "What should I focus on over the next year?",
+]
+
 
 def _norm(s):
     """Normalize level labels so 'US Jr1' matches 'US JR1' / 'us jr 1' etc."""
@@ -98,192 +112,433 @@ def _norm(s):
 
 LEVEL_SCORE_NORM = {_norm(k): v for k, v in LEVEL_SCORE.items()}
 
-st.title("EliteInSight")
-st.caption("College hockey pathway estimate for youth forwards, based on your age-17 season. "
-           "This is a research prototype — it reads patterns in historical data; it does not scout you.")
-
-# ---------------- Where you played (cascading) ----------------
-st.subheader("Where you played (age-17 season)")
-
-team = st.selectbox("Team", list(art["team_info"].keys()) + [OTHER],
-                    index=None, placeholder="Start typing your team name...",
-                    accept_new_options=True,
-                    help="Not in the list? Just type your team's name. You'll then "
-                         "fill in the league, level, and Team Score yourself.")
-
-ti = art["team_info"].get(team, {})
-known_leagues = ti.get("leagues", [])
-known_levels = ti.get("levels", [])
-
-if known_leagues:
-    league_opts = known_leagues + [l for l in art["all_leagues"] if l not in known_leagues] + [OTHER]
-else:
-    league_opts = art["all_leagues"] + [OTHER]
-league = st.selectbox("League", league_opts, index=0 if known_leagues else None,
-                      placeholder="Select your league...",
-                      help="Auto-narrowed to your team's league(s) when the team is recognized.")
-
-if known_levels:
-    level_opts = known_levels + [l for l in art["all_levels"] if l not in known_levels]
-else:
-    level_opts = list(art["all_levels"])
-# ensure every Excel-chart level is selectable even if absent from the dataset
-covered = {_norm(l) for l in level_opts}
-level_opts += [l for l in LEVEL_SCORE if _norm(l) not in covered]
-level_opts += [OTHER]
-level = st.selectbox("Level", level_opts, index=0 if known_levels else None,
-                     placeholder="Select your level...",
-                     help="Your league tier score (L-SCORE) is set automatically from this.")
-
-# ---------------- Derived / entered scores ----------------
-_ts_known = ti.get("team_score")
-team_score = st.number_input(
-    "Team Score (from MyHockeyRankings)", min_value=0.0,
-    value=float(_ts_known) if _ts_known else None,
-    step=1.0, placeholder="e.g. 85",
-    help="Your team's rating on MyHockeyRankings for the team you played for "
-         "during your age-17 season. Most ratings fall between 60 and 100. "
-         "Look up your team on MyHockeyRankings.com.")
-
-# L-SCORE: Excel level chart first, then dataset fallbacks
-if level is not None and _norm(level) in LEVEL_SCORE_NORM:
-    l_score, src = LEVEL_SCORE_NORM[_norm(level)], "level chart"
-elif league in art["league_lscore"]:
-    l_score, src = art["league_lscore"][league], "league (dataset)"
-elif level in art["level_lscore"]:
-    l_score, src = art["level_lscore"][level], "level (dataset)"
-else:
-    l_score, src = art["numeric_medians"]["L-SCORE"], "dataset average"
-
-# ---------------- Season ----------------
-st.subheader("Your season")
-_med_gp = int(art["numeric_medians"]["GP (17)"])
-c1, c2, c3 = st.columns(3)
-with c1:
-    gp = st.number_input("Games played", min_value=1, max_value=100, value=_med_gp)
-    g_tot = st.number_input("Total goals", min_value=0, max_value=200,
-                            value=int(round(art["numeric_medians"]["G/GP (17)"] * _med_gp)))
-with c2:
-    a_tot = st.number_input("Total assists", min_value=0, max_value=200,
-                            value=int(round(art["numeric_medians"]["A/GP (17)"] * _med_gp)))
-    pim_tot = st.number_input("Total PIM", min_value=0, max_value=500,
-                              value=int(round(art["numeric_medians"]["PIM/GP (17)"] * _med_gp)))
-with c3:
-    st.metric("Points per game", f"{(g_tot + a_tot) / gp:.2f}")
-
-# per-game values for the model, derived from totals
-g_pg = g_tot / gp
-a_pg = a_tot / gp
-pim_pg = pim_tot / gp
-
-# ---------------- About you ----------------
-st.subheader("About you")
-
-
-def cat_options(col):
-    opts = [o for o in art["categorical_options"][col] if o not in ("MISSING", "OTHER")]
-    return opts + [OTHER]
-
-
-c4, c5, c6 = st.columns(3)
-with c4:
-    pos = st.selectbox("Position", cat_options("ForwardPos"))
-    shoots = st.selectbox("Shoots", cat_options("Shoots"))
-with c5:
-    unit = st.radio("Height units", ["cm", "ft / in"], horizontal=True)
-    if unit == "cm":
-        height = st.number_input("Height (cm)", min_value=150, max_value=210,
-                                 value=int(art["numeric_medians"]["Height_cm"]))
-    else:
-        _med_in = round(art["numeric_medians"]["Height_cm"] / 2.54)
-        hc1, hc2 = st.columns(2)
-        feet = hc1.number_input("Feet", min_value=4, max_value=7, value=_med_in // 12)
-        inches = hc2.number_input("Inches", min_value=0, max_value=11, value=_med_in % 12)
-        height = int(round((feet * 12 + inches) * 2.54))
-        height = min(max(height, 150), 210)
-        st.caption(f"= {height} cm")
-    birth_month = st.selectbox("Birth month", list(range(1, 13)),
-                               index=int(art["numeric_medians"]["Birth_Month"]) - 1)
-with c6:
-    nation = st.selectbox("Nation", cat_options("Nation"))
-    birth_country = st.selectbox("Birth country", cat_options("Birth_Country"))
-
-ready = (team is not None and league is not None and level is not None
-         and team_score is not None)
-if not ready:
-    st.info("Select your team, league, level, and Team Score to get a read.")
-use_llm = st.toggle("AI-written explanation", value=True,
-                    help="Off = rule-based template. The template is also the automatic "
-                         "fallback if the LLM is slow, unavailable, or misbehaves.")
-submitted = st.button("Get my read", type="primary", use_container_width=True, disabled=not ready)
-
 
 def _clean(v):
     return "MISSING" if (v is None or v == OTHER) else v
 
 
-if submitted:
+def _shown(v):
+    return "Not listed" if v in (None, OTHER, "MISSING") else str(v)
+
+
+def _ft_in(cm):
+    total = round(cm / 2.54)
+    return f"{total // 12}'{total % 12}\""
+
+
+def go(page):
+    st.session_state.page = page
+
+
+st.session_state.setdefault("page", "landing")
+st.session_state.setdefault("chat", [])
+st.session_state.setdefault("pending_q", None)
+
+
+# =============================================================================
+# Landing page
+# =============================================================================
+def landing_page():
+    _, mid, _ = st.columns([1, 2, 1])
+    with mid:
+        if LOGO.exists():
+            st.image(str(LOGO), width="stretch")
+        else:
+            st.markdown(f"<h1 style='text-align:center;font-size:3.2rem;margin-bottom:0'>🏒 {APP_NAME}</h1>",
+                        unsafe_allow_html=True)
+    st.markdown("<h2 style='text-align:center;margin-top:0.5rem'>See where your season fits.</h2>",
+                unsafe_allow_html=True)
+    st.markdown("<p style='text-align:center;font-size:1.1rem'>Compare your age-17 season to players "
+                "who reached college hockey.</p>", unsafe_allow_html=True)
+    _, b, _ = st.columns([1, 1.2, 1])
+    b.button("Analyze My Season  →", type="primary", use_container_width=True,
+             on_click=go, args=("input",))
+
+    st.write("")
+    s1, s2, s3 = st.columns(3)
+    s1.metric("Historical players", N_PLAYERS)
+    s2.metric("Explainable AI", "Transparent")
+    s3.metric("Presented at", "MIT URTC 2026")
+
+    st.write("")
+    c1, c2, c3 = st.columns(3)
+    with c1, st.container(border=True):
+        st.markdown("#### 📊 Compare")
+        st.write("Benchmark your season against thousands of players who later reached college hockey.")
+    with c2, st.container(border=True):
+        st.markdown("#### 🔍 Understand")
+        st.write("See which performance and league factors most influence your comparison.")
+    with c3, st.container(border=True):
+        st.markdown("#### 📈 Improve")
+        st.write("Get evidence-based guidance and a concrete next step for your development.")
+
+    st.info(f"{APP_NAME} is a research prototype based on historical player records. It does not "
+            "predict individual outcomes, evaluate a player's ultimate potential, or guarantee a "
+            "future collegiate level. Use results alongside coaching, scouting, academics, and "
+            "personal development goals.")
+    st.markdown(f"<p style='text-align:center'>Built on historical college hockey player data · "
+                f"<a href='mailto:{CONTACT_EMAIL}'>Contact</a></p>", unsafe_allow_html=True)
+
+
+# =============================================================================
+# Input page
+# =============================================================================
+def input_page():
+    st.button("← Home", on_click=go, args=("landing",))
+    st.title(APP_NAME)
+    st.caption("College hockey pathway estimate for youth forwards, based on your age-17 season. "
+               "This is a research prototype — it reads patterns in historical data; it does not scout you.")
+
+    # ---------------- Where you played (cascading) ----------------
+    st.subheader("Where you played (age-17 season)")
+    team = st.selectbox("Team", list(art["team_info"].keys()) + [OTHER],
+                        index=None, placeholder="Start typing your team name...",
+                        accept_new_options=True,
+                        help="Not in the list? Just type your team's name. You'll then "
+                             "fill in the league, level, and Team Score yourself.")
+    ti = art["team_info"].get(team, {})
+    known_leagues = ti.get("leagues", [])
+    known_levels = ti.get("levels", [])
+
+    if known_leagues:
+        league_opts = known_leagues + [l for l in art["all_leagues"] if l not in known_leagues] + [OTHER]
+    else:
+        league_opts = art["all_leagues"] + [OTHER]
+    league = st.selectbox("League", league_opts, index=0 if known_leagues else None,
+                          placeholder="Select your league...",
+                          help="Auto-narrowed to your team's league(s) when the team is recognized.")
+
+    if known_levels:
+        level_opts = known_levels + [l for l in art["all_levels"] if l not in known_levels]
+    else:
+        level_opts = list(art["all_levels"])
+    covered = {_norm(l) for l in level_opts}
+    level_opts += [l for l in LEVEL_SCORE if _norm(l) not in covered]
+    level_opts += [OTHER]
+    level = st.selectbox("Level", level_opts, index=0 if known_levels else None,
+                         placeholder="Select your level...",
+                         help="Your league tier score (L-SCORE) is set automatically from this.")
+
+    _ts_known = ti.get("team_score")
+    team_score = st.number_input(
+        "Team Score (from MyHockeyRankings)", min_value=0.0,
+        value=float(_ts_known) if _ts_known else None,
+        step=1.0, placeholder="e.g. 85",
+        help="Your team's rating on MyHockeyRankings for the team you played for "
+             "during your age-17 season. Most ratings fall between 60 and 100. "
+             "Look up your team on [MyHockeyRankings.com](https://myhockeyrankings.com).")
+
+    if level is not None and _norm(level) in LEVEL_SCORE_NORM:
+        l_score, src = LEVEL_SCORE_NORM[_norm(level)], "level chart"
+    elif league in art["league_lscore"]:
+        l_score, src = art["league_lscore"][league], "league (dataset)"
+    elif level in art["level_lscore"]:
+        l_score, src = art["level_lscore"][level], "level (dataset)"
+    else:
+        l_score, src = art["numeric_medians"]["L-SCORE"], "dataset average"
+
+    # ---------------- Season ----------------
+    st.subheader("Your season")
+    _med_gp = int(art["numeric_medians"]["GP (17)"])
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        gp = st.number_input("Games played", min_value=1, max_value=100, value=_med_gp)
+        g_tot = st.number_input("Total goals", min_value=0, max_value=200,
+                                value=int(round(art["numeric_medians"]["G/GP (17)"] * _med_gp)))
+    with c2:
+        a_tot = st.number_input("Total assists", min_value=0, max_value=200,
+                                value=int(round(art["numeric_medians"]["A/GP (17)"] * _med_gp)))
+        pim_tot = st.number_input("Total PIM", min_value=0, max_value=500,
+                                  value=int(round(art["numeric_medians"]["PIM/GP (17)"] * _med_gp)))
+    with c3:
+        st.metric("Points per game", f"{(g_tot + a_tot) / gp:.2f}")
+    g_pg, a_pg, pim_pg = g_tot / gp, a_tot / gp, pim_tot / gp
+
+    # ---------------- About you ----------------
+    st.subheader("About you")
+
+    def cat_options(col):
+        opts = [o for o in art["categorical_options"][col] if o not in ("MISSING", "OTHER")]
+        return opts + [OTHER]
+
+    c4, c5, c6 = st.columns(3)
+    with c4:
+        pos = st.selectbox("Position", cat_options("ForwardPos"))
+        shoots = st.selectbox("Shoots", cat_options("Shoots"))
+    with c5:
+        unit = st.radio("Height units", ["cm", "ft / in"], horizontal=True)
+        if unit == "cm":
+            height = st.number_input("Height (cm)", min_value=150, max_value=210,
+                                     value=int(art["numeric_medians"]["Height_cm"]))
+        else:
+            _med_in = round(art["numeric_medians"]["Height_cm"] / 2.54)
+            hc1, hc2 = st.columns(2)
+            feet = hc1.number_input("Feet", min_value=4, max_value=7, value=_med_in // 12)
+            inches = hc2.number_input("Inches", min_value=0, max_value=11, value=_med_in % 12)
+            height = min(max(int(round((feet * 12 + inches) * 2.54)), 150), 210)
+            st.caption(f"= {height} cm")
+        birth_month = st.selectbox("Birth month", list(range(1, 13)),
+                                   index=int(art["numeric_medians"]["Birth_Month"]) - 1,
+                                   format_func=lambda m: calendar.month_name[m])
+    with c6:
+        nation = st.selectbox("Nation", cat_options("Nation"))
+        birth_country = st.selectbox("Birth country", cat_options("Birth_Country"))
+
+    ready = (team is not None and league is not None and level is not None
+             and team_score is not None)
+    if not ready:
+        st.info("Select your team, league, level, and Team Score to continue.")
+    use_llm = st.toggle("AI-written explanation", value=True,
+                        help="Off = rule-based template. The template is also the automatic "
+                             "fallback if the LLM is slow, unavailable, or misbehaves.")
+    submitted = st.button("Analyze My Season", type="primary", use_container_width=True,
+                          disabled=not ready)
+
+    if submitted:
+        inputs = {
+            "League (17, per-game)": _clean(league),
+            "Level": _clean(level),
+            "Team (17, per-game)": _clean(team),
+            "ForwardPos": _clean(pos),
+            "Shoots": _clean(shoots),
+            "Nation": _clean(nation),
+            "Birth_Country": _clean(birth_country),
+            "Team Score": team_score,
+            "L-SCORE": l_score,
+            "Competition Score": None,  # derived: Team Score × L-SCORE
+            "GP (17)": gp,
+            "G/GP (17)": g_pg,
+            "A/GP (17)": a_pg,
+            "PIM/GP (17)": pim_pg,
+            "Height_cm": height,
+            "Birth_Month": birth_month,
+        }
+        with st.spinner("Analyzing your season..."):
+            st.session_state.result = run_analysis(inputs, use_llm, src)
+        st.session_state.chat = []
+        st.session_state.pending_q = None
+        go("results")
+        st.rerun()
+
+
+def run_analysis(inputs, use_llm, lscore_src):
     t0 = time.perf_counter()
-    inputs = {
-        "League (17, per-game)": _clean(league),
-        "Level": _clean(level),
-        "Team (17, per-game)": _clean(team),
-        "ForwardPos": _clean(pos),
-        "Shoots": _clean(shoots),
-        "Nation": _clean(nation),
-        "Birth_Country": _clean(birth_country),
-        "Team Score": team_score,
-        "L-SCORE": l_score,
-        "Competition Score": None,  # derived: Team Score × L-SCORE
-        "GP (17)": gp,
-        "G/GP (17)": g_pg,
-        "A/GP (17)": a_pg,
-        "PIM/GP (17)": pim_pg,
-        "Height_cm": height,
-        "Birth_Month": birth_month,
-    }
     row_df = build_feature_row(inputs, art)
     proba, shap_row = predict_with_shap(row_df, art)
     fv = {f: row_df.iloc[0][f] for f in art["feature_cols"]}
     template_report, tier, t1, t2, gap = generate_player_report(shap_row, fv, proba, art)
+    facts = result_facts(shap_row, proba, art, inputs)
 
-    # LLM attempt (never for guard tier; template on any failure)
     report, source, llm_err, llm_ms = template_report, "template", None, None
     if use_llm and tier != "guard":
         t_llm = time.perf_counter()
-        with st.spinner("Writing your explanation..."):
-            llm_text, llm_src, llm_err = generate_llm_explanation(
-                get_client(), shap_row, proba, art, player=inputs)
+        llm_text, llm_src, llm_err = generate_llm_explanation(
+            get_client(), shap_row, proba, art, player=inputs)
         llm_ms = (time.perf_counter() - t_llm) * 1000
         if llm_src == "llm":
             report, source = llm_text, "llm"
-    elapsed = time.perf_counter() - t0
 
+    top = sorted(
+        ((art["feature_cols"][k], float(shap_row[art["class_index"][t1]][k]))
+         for k in range(len(art["feature_cols"]))),
+        key=lambda x: -abs(x[1]))
+    return dict(inputs=inputs, row=row_df.iloc[0].to_dict(), proba=list(map(float, proba)),
+                tier=tier, t1=t1, t2=t2, gap=gap, facts=facts, report=report,
+                template=template_report, source=source, llm_err=llm_err, llm_ms=llm_ms,
+                top=top, lscore_src=lscore_src, elapsed_ms=(time.perf_counter() - t0) * 1000)
+
+
+# =============================================================================
+# Results page
+# =============================================================================
+def _factor_line(feat, r):
+    """Short, verifiable descriptor for a contributing factor."""
+    inp = r["inputs"]
+    if feat in ("G/GP (17)", "A/GP (17)", "PIM/GP (17)"):
+        return f"{inp[feat]:.2f} per game"
+    if feat in ("TP/GP (17)", "Prod_x_Comp"):
+        return f"{inp['G/GP (17)'] + inp['A/GP (17)']:.2f} points per game"
+    if feat == "GP (17)":
+        return f"{inp['GP (17)']}-game season"
+    if feat == "Height_cm":
+        return f"{inp['Height_cm']} cm ({_ft_in(inp['Height_cm'])})"
+    if feat == "Birth_Month":
+        return calendar.month_name[inp["Birth_Month"]]
+    if feat == "League (17, per-game)":
+        return _shown(inp[feat])
+    if feat == "Level":
+        return _shown(inp["Level"])
+    if feat == "Team (17, per-game)":
+        return _shown(inp[feat])
+    if feat in ("Team Score", "Competition Score", "L-SCORE"):
+        return "based on your team and league"
+    return _shown(inp.get(feat))
+
+
+def results_page():
+    r = st.session_state.get("result")
+    if not r:
+        go("input")
+        st.rerun()
+    inp, f = r["inputs"], r["facts"]
+    guard = r["tier"] == "guard"
+    clear_lean = r["gap"] >= CLEAR_LEAN
+
+    st.button("← Back to input", on_click=go, args=("input",))
+    left, right = st.columns([1.15, 1])
+    with left:
+        st.markdown("## Your Hockey Pathway")
+        if guard:
+            st.markdown("### No confident call on this one")
+            st.write("Your profile sits between pathways without a clear resemblance to any single one.")
+        else:
+            st.write("Your profile most closely resembles")
+            st.markdown(f"<h1 style='margin:0;font-size:2.8rem'>{PATHWAY[r['t1']]}</h1>",
+                        unsafe_allow_html=True)
+            if not clear_lean:
+                st.markdown(f"#### with {PATHWAY[r['t2']]} also a realistic pathway")
+        st.info("This assessment is based on historical player patterns and is not a scouting "
+                "evaluation. Coaches, development opportunities, academics, and personal choices "
+                "all influence future outcomes.")
+    with right, st.container(border=True):
+        st.markdown("#### Your Profile")
+        p1, p2 = st.columns(2)
+        p1.markdown(f"**Position**  \n{_shown(inp['ForwardPos'])}")
+        p2.markdown(f"**Shoots**  \n{_shown(inp['Shoots'])}")
+        p1.markdown(f"**Height**  \n{inp['Height_cm']} cm ({_ft_in(inp['Height_cm'])})")
+        p2.markdown(f"**Birth month**  \n{calendar.month_name[inp['Birth_Month']]}")
+        p1.markdown(f"**Nation**  \n{_shown(inp['Nation'])}")
+        p2.markdown(f"**Birth country**  \n{_shown(inp['Birth_Country'])}")
+        st.markdown(f"**Team**  \n{_shown(inp['Team (17, per-game)'])}")
+        st.markdown(f"**League**  \n{_shown(inp['League (17, per-game)'])} · {_shown(inp['Level'])}")
+        st.markdown("**Season used**  \nAge-17 season")
+
+    # ---------------- Three cards ----------------
+    if not guard and f["block"]:
+        tp = inp["G/GP (17)"] + inp["A/GP (17)"]
+        k1, k2, k3 = st.columns(3)
+        with k1, st.container(border=True):
+            st.markdown("#### ⭐ Strongest Asset")
+            cat, _, detail = f["facts"][0].partition(":")
+            st.markdown(f"**{STRENGTH_TITLE.get(cat.strip(), cat.strip().title())}**")
+            st.write(detail.strip()[:1].upper() + detail.strip()[1:] + ".")
+        with k2, st.container(border=True):
+            st.markdown("#### 📈 Key Performance")
+            st.markdown(f"**{tp:.2f} Points Per Game**")
+            line = (f"{inp['G/GP (17)']:.2f} goals and {inp['A/GP (17)']:.2f} assists per game "
+                    f"across {inp['GP (17)']} games")
+            bench = f["bench"] or {}
+            if "tppg" in bench:
+                mark, div = bench["tppg"], PATHWAY[f["target"]]
+                if tp > mark + 0.05:
+                    verdict, tag = "above", "Above typical"
+                elif tp < mark - 0.05:
+                    verdict, tag = "below", "Room to grow"
+                else:
+                    verdict, tag = "right at", "On pace"
+                line += f" is {verdict} what future {div} forwards typically produced {f['scope']}."
+                st.write(line)
+                if hasattr(st, "badge"):
+                    st.badge(tag)
+                else:
+                    st.caption(tag)
+            else:
+                st.write(line + ".")
+        with k3, st.container(border=True):
+            st.markdown("#### 🎯 Next Step")
+            hint = f["hint"] or "Keep building your all-around game season over season."
+            st.write(hint[:1].upper() + hint[1:].rstrip(".") + ".")
+
+    # ---------------- Comparison bars + factors ----------------
+    b1, b2 = st.columns(2)
+    with b1, st.container(border=True):
+        st.markdown("#### How You Compare to Other Pathways")
+        st.caption("Similarity to players who reached each level (longer bar = more similar).")
+        order = [c for c in ("D1", "D3", "ACHA") if c in art["classes"]]
+        order += [c for c in art["classes"] if c not in order]
+        for c in order:
+            st.progress(min(max(r["proba"][list(art["classes"]).index(c)], 0.0), 1.0),
+                        text=PATHWAY.get(c, c))
+        st.caption("These are similarity scores, not probabilities or predictions.")
+    with b2, st.container(border=True):
+        st.markdown("#### Why This Result?")
+        st.caption("Top factors that influenced this comparison.")
+        for i, (feat, s) in enumerate(r["top"][:5], 1):
+            direction = "supports this comparison" if s > 0 else "pulls away from it"
+            st.markdown(f"**{i}. {FEATURE_LABEL.get(feat, feat)}**  \n"
+                        f"{_factor_line(feat, r)} — {direction}.")
+
+    # ---------------- Written read ----------------
+    with st.expander("Read the full write-up", expanded=guard):
+        st.write(r["report"])
+        st.caption(f"Estimates reflect historical patterns among ~{N_PLAYERS} forwards and are "
+                   "not a scouting evaluation. Coaches who see you play are the best guide.")
+
+    # ---------------- Ask EliteInSight ----------------
     st.divider()
-    if tier == "guard":
-        st.subheader("Our read: no confident call on this one")
-    else:
-        st.subheader(f"Closest pathway pattern: {PATHWAY[t1]}")
-    st.write(report)
-    st.caption("Estimates reflect historical patterns among ~3,800 forwards and are not a scouting "
-               "evaluation. Coaches who see you play are the best guide.")
+    st.markdown(f"#### 💬 Ask {APP_NAME}")
+    st.caption("Have questions about your results? Ask about your pathway, stats, or next steps. "
+               "Answers draw on historical player patterns.")
+    if not st.session_state.chat:
+        qc = st.columns(2)
+        for i, q in enumerate(SUGGESTED_QUESTIONS):
+            if qc[i % 2].button(q, key=f"sq{i}", use_container_width=True):
+                st.session_state.pending_q = q
+    for m in st.session_state.chat:
+        with st.chat_message(m["role"]):
+            st.write(m["content"])
+    typed = st.chat_input(f"Ask {APP_NAME} a question...")
+    question = typed or st.session_state.pending_q
+    if question:
+        st.session_state.pending_q = None
+        with st.chat_message("user"):
+            st.write(question)
+        with st.chat_message("assistant"), st.spinner("Thinking..."):
+            answer, err = answer_followup(get_client(), f["block"], r["report"],
+                                          st.session_state.chat, question)
+            if answer is None:
+                answer = ("I can't give a good answer to that one right now. Try asking about "
+                          "your next step, the leagues to target, or what your read means — "
+                          "and your coaches are the best source for anything beyond your stats.")
+            st.write(answer)
+        st.session_state.chat += [{"role": "user", "content": question},
+                                  {"role": "assistant", "content": answer}]
+        st.session_state.last_chat_err = err
+        st.rerun()
 
+    st.write("")
+    n1, n2 = st.columns(2)
+    n1.button("🔄 New Analysis", type="primary", use_container_width=True,
+              on_click=lambda: (st.session_state.pop("result", None), go("input")))
+    n2.markdown(f"<p style='text-align:center;padding-top:0.5rem'>"
+                f"<a href='mailto:{CONTACT_EMAIL}'>Contact {APP_NAME}</a></p>",
+                unsafe_allow_html=True)
+
+    # ---------------- Developer detail ----------------
     if _is_dev():
         with st.expander("Developer detail (not player-facing)"):
-            st.write({c: f"{p:.1%}" for c, p in zip(art["classes"], proba)})
-            st.write(f"Tier: {tier} | top-1: {t1} | top-2: {t2} | gap: {gap:.3f}")
-            st.write(f"Derived L-SCORE: {l_score} (source: {src}) | Team Score: {team_score}")
-            st.write(f"Model-side team value: {row_df.iloc[0]['Team (17, per-game)']} | "
-                     f"league value: {row_df.iloc[0]['League (17, per-game)']}")
-            st.write(f"Explanation source: {source} ({MODEL_ID if source == 'llm' else 'rule-based'})"
-                     + (f" | LLM call: {llm_ms:.0f} ms" if llm_ms is not None else ""))
-            if llm_err:
-                st.write(f"LLM fallback reason: {llm_err}")
-            if source == "llm":
-                st.write(f"Template (for comparison): {template_report}")
-            st.write(f"End-to-end latency: {elapsed*1000:.0f} ms")
-            top = sorted(
-                ((art["feature_cols"][k], float(shap_row[art["class_index"][t1]][k]))
-                 for k in range(len(art["feature_cols"]))),
-                key=lambda x: -abs(x[1]))[:8]
-            st.write({f: round(s, 3) for f, s in top})
+            st.write({c: f"{p:.1%}" for c, p in zip(art["classes"], r["proba"])})
+            st.write(f"Tier: {r['tier']} | top-1: {r['t1']} | top-2: {r['t2']} | gap: {r['gap']:.3f}")
+            st.write(f"Derived L-SCORE: {inp['L-SCORE']} (source: {r['lscore_src']}) | "
+                     f"Team Score: {inp['Team Score']}")
+            st.write(f"Model-side team value: {r['row']['Team (17, per-game)']} | "
+                     f"league value: {r['row']['League (17, per-game)']}")
+            st.write(f"Explanation source: {r['source']} "
+                     f"({MODEL_ID if r['source'] == 'llm' else 'rule-based'})"
+                     + (f" | LLM call: {r['llm_ms']:.0f} ms" if r["llm_ms"] is not None else ""))
+            if r["llm_err"]:
+                st.write(f"LLM fallback reason: {r['llm_err']}")
+            if r["source"] == "llm":
+                st.write(f"Template (for comparison): {r['template']}")
+            if st.session_state.get("last_chat_err"):
+                st.write(f"Last chat fallback reason: {st.session_state.last_chat_err}")
+            st.write(f"End-to-end latency: {r['elapsed_ms']:.0f} ms")
+            st.write({f_: round(s, 3) for f_, s in r["top"][:8]})
+            if f["block"]:
+                st.code(f["block"])
+
+
+# =============================================================================
+# Router
+# =============================================================================
+{"landing": landing_page, "input": input_page, "results": results_page}[st.session_state.page]()

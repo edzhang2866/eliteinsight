@@ -1,5 +1,11 @@
 """
-EliteinSight — LLM explanation layer, v3 (few-shot).
+EliteInSight — LLM explanation layer, v4 (few-shot + follow-up advisor).
+
+v4 changes vs v3:
+  - result_facts(): the rule-computed facts behind a read, shared with the
+    visual results page (cards) and the follow-up advisor.
+  - answer_followup(): multi-turn Q&A grounded in the same verified facts
+    block, with the same banned-pattern validation (no %, no model talk).
 
 v3 changes vs v2:
   - FEW-SHOT PROMPT: three worked examples (input block -> ideal answer) teach
@@ -368,12 +374,16 @@ def _player_block(p, facts, bench_line, fit_text, hint, tossup):
     return "\n".join(lines)
 
 
-def build_llm_messages(shap_row, proba_row, art, player):
-    """Returns (messages, tier, t1, final_block). messages is None when the
-    guardrail fires or player facts are missing — caller uses the template."""
+def result_facts(shap_row, proba_row, art, player):
+    """Rule-computed facts behind a read, shared by the LLM prompt, the visual
+    results page, and the follow-up advisor. Every value here is verified
+    rule-side; nothing is LLM-generated. `block` is None for the guard tier."""
     tier, t1, t2, gap = classify(proba_row, art["classes"])
+    r = {"tier": tier, "t1": t1, "t2": t2, "gap": gap, "fit": TIER_FIT.get(tier),
+         "block": None, "p": None, "facts": [], "strength": None, "hint": None,
+         "bench": None, "scope": None, "target": None, "growth_only": False}
     if tier == "guard" or player is None:
-        return None, tier, t1, None
+        return r
 
     p = _pf(player)
     growth_only = (tier == "2c" and gap >= CLEAR_LEAN)
@@ -388,8 +398,21 @@ def build_llm_messages(shap_row, proba_row, art, player):
               or barrier_toward(shap_row, art, t1, exclude=strength))
 
     hint = _lever_hint(lf, p, target, growth_only)
+    bench, scope = (None, None) if growth_only else _bench_scope(p["league"], target)
     block = _player_block(p, facts, _bench_line(p, target, growth_only),
                           TIER_FIT[tier], hint, tossup=tier in ("1a", "2a"))
+    r.update(p=p, facts=facts, strength=strength, hint=hint, bench=bench,
+             scope=scope, target=target, block=block, growth_only=growth_only)
+    return r
+
+
+def build_llm_messages(shap_row, proba_row, art, player):
+    """Returns (messages, tier, t1, final_block). messages is None when the
+    guardrail fires or player facts are missing — caller uses the template."""
+    r = result_facts(shap_row, proba_row, art, player)
+    tier, t1, block = r["tier"], r["t1"], r["block"]
+    if block is None:
+        return None, tier, t1, None
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     for u, a in FEW_SHOTS:
@@ -478,3 +501,44 @@ def generate_llm_explanation(client, shap_row, proba_row, art, player=None):
     if not _acceptable(text, final_block):
         return None, None, f"output failed validation: {text[:120]!r}"
     return text, "llm", None
+
+
+# ---------------------------------------------------------------------------
+# Follow-up advisor (multi-turn Q&A after the read)
+# ---------------------------------------------------------------------------
+
+CHAT_SYSTEM = """You are the EliteInSight advisor. A 17-year-old hockey forward (or their family) has just received the read below and is asking follow-up questions. Answer in 2-5 plain, friendly sentences.
+
+Hard rules:
+- Ground every answer in the PLAYER READ and the FACTS block. Use ONLY numbers that appear there; never invent, estimate, or round differently.
+- Never mention percentages, probabilities, confidence, models, scores, ratings, or tiers. If asked how sure the read is, say it reflects patterns among past players, not a prediction about them.
+- Never suggest changing physical traits (height, age, birth month) and never treat position, shooting side, or nationality as things to fix.
+- ACHA and Division III are real, respectable college hockey — never call them fallbacks or lesser.
+- For questions outside these facts (specific colleges, coaches, recruiting rules, academics), answer in general terms only and point them to their coaches, who see them play.
+- Honest and encouraging, no guarantees, no hype."""
+
+CHAT_MAX_TOKENS = 320
+CHAT_HISTORY_TURNS = 8
+
+
+def answer_followup(client, block, report, history, question):
+    """Returns (answer, error). `history` is a list of {"role","content"} dicts
+    from earlier turns (user/assistant only). Never raises."""
+    if client is None:
+        return None, "no HF token configured"
+    if not question or not question.strip():
+        return None, "empty question"
+    context = (CHAT_SYSTEM + "\n\nPLAYER READ (already shown to the player):\n" + (report or "")
+               + "\n\nFACTS:\n" + (block or "(no verified facts block for this profile)"))
+    messages = ([{"role": "system", "content": context}]
+                + [m for m in history if m.get("role") in ("user", "assistant")][-CHAT_HISTORY_TURNS:]
+                + [{"role": "user", "content": question.strip()}])
+    try:
+        out = client.chat_completion(messages=messages, max_tokens=CHAT_MAX_TOKENS,
+                                     temperature=0.6)
+        text = out.choices[0].message.content.strip()
+    except Exception as e:
+        return None, str(e)
+    if not text or len(text) > 2000 or _BAD_PATTERNS.search(text):
+        return None, f"answer failed validation: {text[:120]!r}"
+    return text, None
