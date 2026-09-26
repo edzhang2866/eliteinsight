@@ -3,3 +3,4 @@ catboost==1.2.10
 pandas==3.0.1
 numpy>=2.3.3
 huggingface_hub==1.24.0
+gspread==6.2.1

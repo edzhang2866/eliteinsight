@@ -26,6 +26,8 @@ Run:  streamlit run app.py
 
 import calendar
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import streamlit as st
@@ -66,6 +68,37 @@ def _is_dev():
         return bool(dev_email) and getattr(st.user, "email", None) == dev_email
     except Exception:
         return False
+
+
+@st.cache_resource
+def _log_book():
+    import gspread
+    gc = gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
+    return gc.open_by_url(st.secrets["LOG_SHEET_URL"])
+
+
+def log_row(tab, record):
+    """Append one row to a tab of the logging Google Sheet. Creates the tab with a
+    header row the first time. Does nothing if the secrets are not set, and never
+    lets a logging failure reach the player."""
+    try:
+        if "gcp_service_account" not in st.secrets:
+            return
+        import gspread
+        book = _log_book()
+        try:
+            ws = book.worksheet(tab)
+        except gspread.WorksheetNotFound:
+            ws = book.add_worksheet(tab, rows=1000, cols=len(record))
+            ws.append_row(list(record))
+        ws.append_row(["" if v is None else v if isinstance(v, (str, int, float)) else str(v)
+                       for v in record.values()])
+    except Exception as e:
+        print(f"log_row({tab}) failed: {e!r}")
+
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 art = get_artifacts()
@@ -128,16 +161,58 @@ def _ft_in(cm):
 
 def go(page):
     st.session_state.page = page
+    st.session_state.scroll_top = True
+
+
+def _scroll_to_top():
+    """Streamlit keeps the scroll position across page switches; reset it once."""
+    if st.session_state.pop("scroll_top", False):
+        st.html("<script>setTimeout(() => document.querySelector("
+                "'[data-testid=\"stMain\"]')?.scrollTo(0, 0), 50)</script>",
+                unsafe_allow_javascript=True)
 
 
 st.session_state.setdefault("page", "landing")
 st.session_state.setdefault("chat", [])
 st.session_state.setdefault("pending_q", None)
+st.session_state.setdefault("sid", uuid.uuid4().hex[:12])  # links season_log to contacts
 
 
 # =============================================================================
 # Landing page
 # =============================================================================
+def contact_form():
+    """Optional sign-up, saved to the 'contacts' tab only with consent."""
+    if st.session_state.get("contact_saved"):
+        st.success("Thanks! We'll be in touch.")
+        return
+    with st.form("contact"):
+        st.markdown("#### 📬 Stay in touch (optional)")
+        st.caption("Want updates or to help with our research? Every field is optional, "
+                   "and you can analyze your season without filling this in.")
+        c1, c2 = st.columns(2)
+        name = c1.text_input("Name")
+        email = c2.text_input("Email")
+        cur_team = c1.text_input("Current team")
+        hometown = c2.text_input("Where you're from")
+        consent = st.checkbox(
+            f"I agree that {APP_NAME} may store this information and contact me about "
+            "the project. I am 18 or older, or I have a parent or guardian's permission.")
+        if st.form_submit_button("Submit"):
+            if not consent:
+                st.warning("Please check the consent box to submit.")
+            elif not (name or email or cur_team or hometown):
+                st.warning("Fill in at least one field.")
+            else:
+                log_row("contacts", {
+                    "timestamp": _now(), "session_id": st.session_state.sid,
+                    "name": name.strip(), "email": email.strip(),
+                    "current team": cur_team.strip(), "hometown": hometown.strip(),
+                    "consent": True})
+                st.session_state.contact_saved = True
+                st.rerun()
+
+
 def landing_page():
     _, mid, _ = st.columns([1, 2, 1])
     with mid:
@@ -150,10 +225,6 @@ def landing_page():
                 unsafe_allow_html=True)
     st.markdown("<p style='text-align:center;font-size:1.1rem'>Compare your age-17 season to players "
                 "who reached college hockey.</p>", unsafe_allow_html=True)
-    _, b, _ = st.columns([1, 1.2, 1])
-    b.button("Analyze My Season  →", type="primary", use_container_width=True,
-             on_click=go, args=("input",))
-
     st.write("")
     s1, s2, s3 = st.columns(3)
     s1.metric("Historical players", N_PLAYERS)
@@ -171,6 +242,12 @@ def landing_page():
     with c3, st.container(border=True):
         st.markdown("#### 📈 Improve")
         st.write("Get evidence-based guidance and a concrete next step for your development.")
+
+    st.write("")
+    contact_form()
+    _, b, _ = st.columns([1, 1.2, 1])
+    b.button("Analyze My Season  →", type="primary", use_container_width=True,
+             on_click=go, args=("input",))
 
     st.info(f"{APP_NAME} is a research prototype based on historical player records. It does not "
             "predict individual outcomes, evaluate a player's ultimate potential, or guarantee a "
@@ -293,6 +370,8 @@ def input_page():
                              "fallback if the LLM is slow, unavailable, or misbehaves.")
     submitted = st.button("Analyze My Season", type="primary", use_container_width=True,
                           disabled=not ready)
+    st.caption(f"{APP_NAME} records the season details you enter (never your name) "
+               "to improve the tool.")
 
     if submitted:
         inputs = {
@@ -314,7 +393,15 @@ def input_page():
             "Birth_Month": birth_month,
         }
         with st.spinner("Analyzing your season..."):
-            st.session_state.result = run_analysis(inputs, use_llm, src)
+            r = st.session_state.result = run_analysis(inputs, use_llm, src)
+            log_row("season_log", {
+                "timestamp": _now(), "session_id": st.session_state.sid,
+                **inputs, "Total goals": g_tot, "Total assists": a_tot, "Total PIM": pim_tot,
+                "L-SCORE source": src, "AI explanation on": use_llm,
+                "top1": r["t1"], "top2": r["t2"], "tier": r["tier"], "gap": r["gap"],
+                **{f"sim_{c}": p for c, p in zip(art["classes"], r["proba"])},
+                "explanation source": r["source"],
+            })
         st.session_state.chat = []
         st.session_state.pending_q = None
         go("results")
@@ -487,7 +574,9 @@ def results_page():
     for m in st.session_state.chat:
         with st.chat_message(m["role"]):
             st.write(m["content"])
-    typed = st.chat_input(f"Ask {APP_NAME} a question...")
+    # Inside a container the chat box renders inline. A top-level st.chat_input is
+    # pinned to the bottom and makes Streamlit auto-scroll the page to the bottom.
+    typed = st.container().chat_input(f"Ask {APP_NAME} a question...")
     question = typed or st.session_state.pending_q
     if question:
         st.session_state.pending_q = None
@@ -542,3 +631,4 @@ def results_page():
 # Router
 # =============================================================================
 {"landing": landing_page, "input": input_page, "results": results_page}[st.session_state.page]()
+_scroll_to_top()
