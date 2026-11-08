@@ -79,11 +79,11 @@ def _log_book():
 
 def log_row(tab, record):
     """Append one row to a tab of the logging Google Sheet. Creates the tab with a
-    header row the first time. Does nothing if the secrets are not set, and never
-    lets a logging failure reach the player."""
+    header row the first time. Returns True if the row was saved. Never raises, so
+    a logging failure never crashes the page."""
     try:
         if "gcp_service_account" not in st.secrets:
-            return
+            return False
         import gspread
         book = _log_book()
         try:
@@ -93,8 +93,10 @@ def log_row(tab, record):
             ws.append_row(list(record))
         ws.append_row(["" if v is None else v if isinstance(v, (str, int, float)) else str(v)
                        for v in record.values()])
+        return True
     except Exception as e:
         print(f"log_row({tab}) failed: {e!r}")
+        return False
 
 
 def _now():
@@ -124,6 +126,13 @@ FEATURE_LABEL = {
     "PIM/GP (17)": "Penalty minutes", "Height_cm": "Height",
     "Birth_Month": "Birth month", "ForwardPos": "Position", "Shoots": "Shoots",
     "Nation": "Nation", "Birth_Country": "Birth country",
+    "G_to_A_ratio": "Goal and assist balance",
+}
+# Player-facing names for the short codes in the model's category values.
+VALUE_LABEL = {
+    "C": "Center", "W": "Wing", "F": "Forward", "L": "Left", "R": "Right",
+    "CAN": "Canada", "RUS": "Russia", "RUSSIA": "Russia",
+    "CANADA / USA": "Canada / USA", "USA / CANADA": "USA / Canada",
 }
 STRENGTH_TITLE = {
     "production": "Scoring Production", "durability": "Full Season Played",
@@ -136,6 +145,9 @@ SUGGESTED_QUESTIONS = [
     "What leagues should I target next?",
     "What should I focus on over the next year?",
 ]
+# Each chat question is a call to the AI service and uses your Hugging Face credit.
+MAX_QUESTIONS = 20
+MAX_QUESTION_CHARS = 500
 
 
 def _norm(s):
@@ -151,7 +163,7 @@ def _clean(v):
 
 
 def _shown(v):
-    return "Not listed" if v in (None, OTHER, "MISSING") else str(v)
+    return "Not listed" if v in (None, OTHER, "MISSING", "NAN") else VALUE_LABEL.get(v, str(v))
 
 
 def _ft_in(cm):
@@ -175,6 +187,7 @@ def _scroll_to_top():
 st.session_state.setdefault("page", "landing")
 st.session_state.setdefault("chat", [])
 st.session_state.setdefault("pending_q", None)
+st.session_state.setdefault("q_count", 0)  # chat questions this visit; not reset by New Analysis
 st.session_state.setdefault("sid", uuid.uuid4().hex[:12])  # links season_log to contacts
 
 
@@ -196,21 +209,24 @@ def contact_form():
         cur_team = c1.text_input("Current team")
         hometown = c2.text_input("Where you're from")
         consent = st.checkbox(
-            f"I agree that {APP_NAME} may store this information and contact me about "
-            "the project. I am 18 or older, or I have a parent or guardian's permission.")
+            f"I agree that {APP_NAME} may store this information, link it to the seasons "
+            "I analyze, and contact me about the project. I am 18 or older, or I have a "
+            "parent or guardian's permission.")
         if st.form_submit_button("Submit"):
             if not consent:
                 st.warning("Please check the consent box to submit.")
             elif not (name or email or cur_team or hometown):
                 st.warning("Fill in at least one field.")
-            else:
-                log_row("contacts", {
+            elif log_row("contacts", {
                     "timestamp": _now(), "session_id": st.session_state.sid,
                     "name": name.strip(), "email": email.strip(),
                     "current team": cur_team.strip(), "hometown": hometown.strip(),
-                    "consent": True})
+                    "consent": True}):
                 st.session_state.contact_saved = True
                 st.rerun()
+            else:
+                st.error("Sorry, we couldn't save that right now. Please try again in a "
+                         f"minute, or email us at {CONTACT_EMAIL}.")
 
 
 def landing_page():
@@ -335,13 +351,16 @@ def input_page():
     st.subheader("About you")
 
     def cat_options(col):
-        opts = [o for o in art["categorical_options"][col] if o not in ("MISSING", "OTHER")]
+        opts = [o for o in art["categorical_options"][col] if o not in ("MISSING", "OTHER", "NAN")]
         return opts + [OTHER]
+
+    def label(v):
+        return VALUE_LABEL.get(v, v)
 
     c4, c5, c6 = st.columns(3)
     with c4:
-        pos = st.selectbox("Position", cat_options("ForwardPos"))
-        shoots = st.selectbox("Shoots", cat_options("Shoots"))
+        pos = st.selectbox("Position", cat_options("ForwardPos"), format_func=label)
+        shoots = st.selectbox("Shoots", cat_options("Shoots"), format_func=label)
     with c5:
         unit = st.radio("Height units", ["cm", "ft / in"], horizontal=True)
         if unit == "cm":
@@ -358,20 +377,25 @@ def input_page():
                                    index=int(art["numeric_medians"]["Birth_Month"]) - 1,
                                    format_func=lambda m: calendar.month_name[m])
     with c6:
-        nation = st.selectbox("Nation", cat_options("Nation"))
-        birth_country = st.selectbox("Birth country", cat_options("Birth_Country"))
+        nation = st.selectbox("Nation", cat_options("Nation"), format_func=label)
+        birth_country = st.selectbox("Birth country", cat_options("Birth_Country"),
+                                     format_func=label)
 
     ready = (team is not None and league is not None and level is not None
              and team_score is not None)
     if not ready:
         st.info("Select your team, league, level, and Team Score to continue.")
     use_llm = st.toggle("AI-written explanation", value=True,
-                        help="Off = rule-based template. The template is also the automatic "
-                             "fallback if the LLM is slow, unavailable, or misbehaves.")
+                        help="On = your season details (never your name) are sent to an "
+                             "outside AI service to write your explanation. Off = rule-based "
+                             "template. The template is also the automatic fallback if the "
+                             "LLM is slow, unavailable, or misbehaves.")
     submitted = st.button("Analyze My Season", type="primary", use_container_width=True,
                           disabled=not ready)
-    st.caption(f"{APP_NAME} records the season details you enter (never your name) "
-               "to improve the tool.")
+    st.caption(f"{APP_NAME} saves the season details you enter to improve the tool. If you "
+               "signed up on the home page, they are linked to your sign-up. With AI-written "
+               "explanation on, your season details (never your name) are also sent to an "
+               "outside AI service.")
 
     if submitted:
         inputs = {
@@ -443,8 +467,13 @@ def _factor_line(feat, r):
     inp = r["inputs"]
     if feat in ("G/GP (17)", "A/GP (17)", "PIM/GP (17)"):
         return f"{inp[feat]:.2f} per game"
-    if feat in ("TP/GP (17)", "Prod_x_Comp"):
+    if feat == "TP/GP (17)":
         return f"{inp['G/GP (17)'] + inp['A/GP (17)']:.2f} points per game"
+    if feat == "Prod_x_Comp":
+        return (f"{inp['G/GP (17)'] + inp['A/GP (17)']:.2f} points per game "
+                "against your level of competition")
+    if feat == "G_to_A_ratio":
+        return f"{inp['G/GP (17)']:.2f} goals and {inp['A/GP (17)']:.2f} assists per game"
     if feat == "GP (17)":
         return f"{inp['GP (17)']}-game season"
     if feat == "Height_cm":
@@ -565,8 +594,10 @@ def results_page():
     st.divider()
     st.markdown(f"#### 💬 Ask {APP_NAME}")
     st.caption("Have questions about your results? Ask about your pathway, stats, or next steps. "
-               "Answers draw on historical player patterns.")
-    if not st.session_state.chat:
+               "Answers draw on historical player patterns. Your questions and season details "
+               "are sent to an outside AI service to write the answers.")
+    out_of_questions = st.session_state.q_count >= MAX_QUESTIONS
+    if not st.session_state.chat and not out_of_questions:
         qc = st.columns(2)
         for i, q in enumerate(SUGGESTED_QUESTIONS):
             if qc[i % 2].button(q, key=f"sq{i}", use_container_width=True):
@@ -576,10 +607,17 @@ def results_page():
             st.write(m["content"])
     # Inside a container the chat box renders inline. A top-level st.chat_input is
     # pinned to the bottom and makes Streamlit auto-scroll the page to the bottom.
-    typed = st.container().chat_input(f"Ask {APP_NAME} a question...")
-    question = typed or st.session_state.pending_q
+    if out_of_questions:
+        st.info(f"You've reached the limit of {MAX_QUESTIONS} questions for this visit. "
+                f"For more help, email us at {CONTACT_EMAIL}.")
+        question = None
+    else:
+        typed = st.container().chat_input(f"Ask {APP_NAME} a question...",
+                                          max_chars=MAX_QUESTION_CHARS)
+        question = typed or st.session_state.pending_q
     if question:
         st.session_state.pending_q = None
+        st.session_state.q_count += 1
         with st.chat_message("user"):
             st.write(question)
         with st.chat_message("assistant"), st.spinner("Thinking..."):

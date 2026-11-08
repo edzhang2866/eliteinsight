@@ -5,7 +5,8 @@ v4 changes vs v3:
   - result_facts(): the rule-computed facts behind a read, shared with the
     visual results page (cards) and the follow-up advisor.
   - answer_followup(): multi-turn Q&A grounded in the same verified facts
-    block, with the same banned-pattern validation (no %, no model talk).
+    block, with the same banned-pattern validation (no %, no model talk) and
+    the same numeric whitelist.
 
 v3 changes vs v2:
   - FEW-SHOT PROMPT: three worked examples (input block -> ideal answer) teach
@@ -446,22 +447,28 @@ def _allowed_numbers(final_block):
     return allowed
 
 
-def _acceptable(text, final_block):
-    """Right length, no banned talk, and — critically — no number that was not
-    in the data block (kills fabricated stats AND parroted few-shot numbers)."""
-    if not text:
-        return False
-    n_sentences = len(re.findall(r"[.!?]", text))
-    if not (2 <= n_sentences <= 8) or len(text) > 1400:
-        return False
-    if _BAD_PATTERNS.search(text):
-        return False
-    allowed = _allowed_numbers(final_block)
+def _numbers_ok(text, source):
+    """True if every number in `text` literally appears in `source`."""
+    allowed = _allowed_numbers(source)
     for num in _NUM_RE.findall(text):
         trimmed = num.rstrip("0").rstrip(".") if "." in num else num
         if num not in allowed and trimmed not in allowed:
             return False
     return True
+
+
+def _acceptable(text, final_block):
+    """Right length, no banned talk, and — critically — no number that was not
+    in the data block (kills fabricated stats AND parroted few-shot numbers)."""
+    if not text:
+        return False
+    # Count sentence ends only: the dot in "0.66" must not count as a sentence.
+    n_sentences = len(re.findall(r"[.!?](?:\s|$)", text))
+    if not (2 <= n_sentences <= 8) or len(text) > 1400:
+        return False
+    if _BAD_PATTERNS.search(text):
+        return False
+    return _numbers_ok(text, final_block)
 
 
 # ---------------------------------------------------------------------------
@@ -541,4 +548,10 @@ def answer_followup(client, block, report, history, question):
         return None, str(e)
     if not text or len(text) > 2000 or _BAD_PATTERNS.search(text):
         return None, f"answer failed validation: {text[:120]!r}"
+    # Same number whitelist as the read: the facts, the read, the earlier turns
+    # (assistant turns already passed this check) and the player's own question.
+    source = "\n".join([block or "", report or "", question]
+                       + [m["content"] for m in history])
+    if not _numbers_ok(text, source):
+        return None, f"answer used a number not in the facts: {text[:120]!r}"
     return text, None
