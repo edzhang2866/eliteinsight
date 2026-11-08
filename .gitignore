@@ -1,3 +1,6 @@
 .streamlit/
 __pycache__/
-*.ipynb_checkpoints.pytest_cache/
+*.ipynb_checkpoints
+.pytest_cache/
+hockey_probability_outputs/
+*.csv
