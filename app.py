@@ -58,13 +58,13 @@ def get_client():
 def _is_dev():
     """Developer view: DEV_MODE secret (local PC), a DEV_KEY passed in the URL
     (?dev=...), or a logged-in viewer whose email matches DEV_EMAIL."""
-    if st.secrets.get("DEV_MODE", False):
-        return True
-    dev_key = st.secrets.get("DEV_KEY", "")
-    if dev_key and st.query_params.get("dev") == dev_key:
-        return True
-    dev_email = st.secrets.get("DEV_EMAIL", "")
-    try:
+    try:  # st.secrets raises when no secrets file exists at all (e.g. a fresh laptop)
+        if st.secrets.get("DEV_MODE", False):
+            return True
+        dev_key = st.secrets.get("DEV_KEY", "")
+        if dev_key and st.query_params.get("dev") == dev_key:
+            return True
+        dev_email = st.secrets.get("DEV_EMAIL", "")
         return bool(dev_email) and getattr(st.user, "email", None) == dev_email
     except Exception:
         return False
@@ -74,13 +74,16 @@ def _is_dev():
 def _log_book():
     import gspread
     gc = gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
+    gc.http_client.set_timeout(10)  # seconds; a stalled Google call must not hang the page
     return gc.open_by_url(st.secrets["LOG_SHEET_URL"])
 
 
 def log_row(tab, record):
-    """Append one row to a tab of the logging Google Sheet. Creates the tab with a
-    header row the first time. Returns True if the row was saved. Never raises, so
-    a logging failure never crashes the page."""
+    """Append one row to a tab of the logging Google Sheet. Values are matched to
+    the tab's header row by name, and new fields get a new header column, so
+    adding or reordering fields never shifts data under the wrong header.
+    Returns True if the row was saved. Never raises, so a logging failure never
+    crashes the page."""
     try:
         if "gcp_service_account" not in st.secrets:
             return False
@@ -90,9 +93,16 @@ def log_row(tab, record):
             ws = book.worksheet(tab)
         except gspread.WorksheetNotFound:
             ws = book.add_worksheet(tab, rows=1000, cols=len(record))
-            ws.append_row(list(record))
-        ws.append_row(["" if v is None else v if isinstance(v, (str, int, float)) else str(v)
-                       for v in record.values()])
+        header = ws.row_values(1)
+        new = [k for k in record if k not in header]
+        if new:
+            header += new
+            if len(header) > ws.col_count:
+                ws.add_cols(len(header) - ws.col_count)
+            ws.update([header], "A1")
+        ws.append_row(["" if (v := record.get(h)) is None
+                       else v if isinstance(v, (str, int, float)) else str(v)
+                       for h in header])
         return True
     except Exception as e:
         print(f"log_row({tab}) failed: {e!r}")
@@ -314,7 +324,7 @@ def input_page():
 
     _ts_known = ti.get("team_score")
     team_score = st.number_input(
-        "Team Score (from MyHockeyRankings)", min_value=0.0,
+        "Team Score (from MyHockeyRankings)", min_value=0.0, max_value=100.0,
         value=float(_ts_known) if _ts_known else None,
         step=1.0, placeholder="e.g. 85",
         help="Your team's rating on MyHockeyRankings for the team you played for "
@@ -554,10 +564,7 @@ def results_page():
                     verdict, tag = "right at", "On pace"
                 line += f" is {verdict} what future {div} forwards typically produced {f['scope']}."
                 st.write(line)
-                if hasattr(st, "badge"):
-                    st.badge(tag)
-                else:
-                    st.caption(tag)
+                st.badge(tag)
             else:
                 st.write(line + ".")
         with k3, st.container(border=True):

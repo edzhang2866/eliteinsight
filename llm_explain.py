@@ -37,8 +37,8 @@ import os
 import re
 from pathlib import Path
 
-from explain import (ADVISABLE, CLEAR_LEAN, EFFORT, PATHWAY, PLACEMENT,
-                     barrier_toward, classify, genuine_strength, lever_phrase)
+from explain import (CLEAR_LEAN, PATHWAY, PLACEMENT, classify, genuine_strength,
+                     lever_phrase, next_step_feature, target_division)
 
 MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
 LLM_TIMEOUT_S = 10.0          # hard cap so total response stays under 5 s
@@ -133,7 +133,7 @@ def _bench_scope(league, division):
     return None, None
 
 
-def _strength_fact(feat, p, t1):
+def _strength_fact(feat, p):
     """Map a SHAP-selected strength feature to a verifiable raw-stat sentence."""
     if feat is None:
         return None
@@ -176,7 +176,7 @@ def _strength_facts(shap_row, art, t1, p):
     s1 = genuine_strength(shap_row, art, t1)
     s2 = genuine_strength(shap_row, art, t1, exclude=s1) if s1 else None
     for f in (s1, s2):
-        line = _strength_fact(f, p, t1)
+        line = _strength_fact(f, p)
         cat = _FACT_CATEGORY.get(f)
         if line and cat not in seen:
             facts.append(line)
@@ -388,16 +388,9 @@ def result_facts(shap_row, proba_row, art, player):
 
     p = _pf(player)
     growth_only = (tier == "2c" and gap >= CLEAR_LEAN)
-    target = "D1" if tier in ("1a", "1b", "1c") else "D3"
+    target = target_division(tier)
     facts, strength = _strength_facts(shap_row, art, t1, p)
-
-    if growth_only:
-        lf = (barrier_toward(shap_row, art, "D3", exclude=strength, effort_only=True)
-              or genuine_strength(shap_row, art, t1, exclude=strength))
-    else:
-        lf = (barrier_toward(shap_row, art, target, exclude=strength)
-              or barrier_toward(shap_row, art, t1, exclude=strength))
-
+    lf = next_step_feature(shap_row, art, tier, t1, gap, strength)
     hint = _lever_hint(lf, p, target, growth_only)
     bench, scope = (None, None) if growth_only else _bench_scope(p["league"], target)
     block = _player_block(p, facts, _bench_line(p, target, growth_only),
@@ -428,9 +421,12 @@ def build_llm_messages(shap_row, proba_row, art, player):
 # ---------------------------------------------------------------------------
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
-# %/probability/confidence/model talk, and any engineered-feature name.
+# %/probability/confidence/model talk, and any engineered-feature name. Kept
+# narrow on purpose: "play with confidence" and "role model" are fine advice.
 _BAD_PATTERNS = re.compile(
-    r"%|\bpercent|probabilit|confiden|\bmodel\b|\bodds\b|"
+    r"%|\bpercent|probabilit|"
+    r"confidence\s+(?:level|score|interval)|\b(?:how|very|fairly|not)\s+confident\b|"
+    r"\b(?:the|our|this|statistical|machine[\s-]learning)\s+model\b|\bodds\b|"
     r"l[\s-]?score|competition\s+score|team\s+score|comp\s+score|"
     r"prod[\s_]*x[\s_]*comp|tier\s+score|\brating\b",
     re.IGNORECASE)
@@ -447,6 +443,11 @@ def _allowed_numbers(final_block):
     return allowed
 
 
+def _finished(text):
+    """False if the AI ran out of tokens mid-sentence."""
+    return text.rstrip(" \"')”’")[-1:] in (".", "!", "?")
+
+
 def _numbers_ok(text, source):
     """True if every number in `text` literally appears in `source`."""
     allowed = _allowed_numbers(source)
@@ -460,7 +461,7 @@ def _numbers_ok(text, source):
 def _acceptable(text, final_block):
     """Right length, no banned talk, and — critically — no number that was not
     in the data block (kills fabricated stats AND parroted few-shot numbers)."""
-    if not text:
+    if not text or not _finished(text):
         return False
     # Count sentence ends only: the dot in "0.66" must not count as a sentence.
     n_sentences = len(re.findall(r"[.!?](?:\s|$)", text))
@@ -548,6 +549,8 @@ def answer_followup(client, block, report, history, question):
         return None, str(e)
     if not text or len(text) > 2000 or _BAD_PATTERNS.search(text):
         return None, f"answer failed validation: {text[:120]!r}"
+    if not _finished(text):
+        return None, f"answer was cut off: {text[-120:]!r}"
     # Same number whitelist as the read: the facts, the read, the earlier turns
     # (assistant turns already passed this check) and the player's own question.
     source = "\n".join([block or "", report or "", question]

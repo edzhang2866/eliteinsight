@@ -32,21 +32,38 @@ BLOCK = ("- Season: 0.31 goals + 0.35 assists per game (0.66 points per game) ov
 
 @pytest.fixture
 def sheet(monkeypatch):
-    """A fake Google Sheet. `sheet.rows` holds saved rows; set `sheet.fail`
-    to make every write raise, like Google being down."""
-    fake = types.SimpleNamespace(rows=[], fail=False)
+    """A fake Google Sheet with one tab per name. `sheet.tabs[name]` is a list
+    of rows, header first; set `sheet.fail` to make every write raise, like
+    Google being down."""
+    fake = types.SimpleNamespace(tabs={}, fail=False)
 
     class Worksheet:
+        def __init__(self, tab):
+            self.grid = fake.tabs.setdefault(tab, [])
+            self.col_count = 5
+
+        def row_values(self, row):
+            return list(self.grid[row - 1]) if len(self.grid) >= row else []
+
+        def add_cols(self, n):
+            self.col_count += n
+
+        def update(self, values, range_name):
+            assert range_name == "A1" and len(values[0]) <= self.col_count
+            self.grid[:1] = [list(values[0])]
+
         def append_row(self, values):
             if fake.fail:
                 raise RuntimeError("Google is down")
-            fake.rows.append(values)
+            self.grid.append(values)
 
     class Book:
         def worksheet(self, tab):
-            return Worksheet()
+            return Worksheet(tab)
 
     class Client:
+        http_client = types.SimpleNamespace(set_timeout=lambda seconds: None)
+
         def open_by_url(self, url):
             return Book()
 
@@ -69,16 +86,30 @@ def submit_signup(name):
 
 def test_signup_is_saved_and_thanked(sheet):
     at = submit_signup("Sam Test")
-    assert len(sheet.rows) == 1 and "Sam Test" in sheet.rows[0]
+    header, row = sheet.tabs["contacts"]
+    assert row[header.index("name")] == "Sam Test"
     assert [s.value for s in at.success] == ["Thanks! We'll be in touch."]
 
 
 def test_failed_signup_is_not_thanked(sheet):
     sheet.fail = True
     at = submit_signup("Sam Test")
-    assert sheet.rows == []
+    assert len(sheet.tabs["contacts"]) <= 1  # at most the header row
     assert not at.success
     assert "couldn't save" in at.error[0].value
+
+
+def test_rows_line_up_with_headers_when_fields_change(sheet):
+    sheet.tabs["season_log"] = [["b", "a"], [2, 1]]   # an older layout
+    at = AppTest.from_string(
+        "import app\n"
+        "app.log_row('season_log', {'a': 10, 'b': 20, 'c': 30, 'd': 40, 'e': 50, 'f': 60})",
+        default_timeout=120)
+    at.secrets["gcp_service_account"] = {"type": "fake"}
+    at.secrets["LOG_SHEET_URL"] = "fake"
+    at.run()
+    assert sheet.tabs["season_log"] == [["b", "a", "c", "d", "e", "f"], [2, 1],
+                                        [20, 10, 30, 40, 50, 60]]
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +127,22 @@ def test_good_five_sentence_read_passes():
 def test_read_with_invented_number_fails():
     assert not llm_explain._acceptable(
         "Your 0.66 points per game is strong. Aim for 1.25 next season.", BLOCK)
+
+
+def test_normal_hockey_advice_is_not_banned():
+    ok = "Keep playing with confidence. Find a role model on your team and learn from them."
+    assert llm_explain._acceptable(ok, BLOCK)
+    for bad in ("The model says you are close. Keep working.",
+                "We are fairly confident you fit here. Keep working."):
+        assert not llm_explain._acceptable(bad, BLOCK)
+
+
+def test_cut_off_answers_are_rejected():
+    assert not llm_explain._acceptable(
+        "Your 0.66 points per game is strong. The next step is raising your", BLOCK)
+    answer, err = llm_explain.answer_followup(
+        FakeAI("Keep building your season. The best next step is"), BLOCK, "", [], "What next?")
+    assert answer is None and "cut off" in err
 
 
 class FakeAI:

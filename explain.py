@@ -104,7 +104,6 @@ def predict_with_shap(row_df: pd.DataFrame, art: dict):
 
 TOSS_UP = 0.10
 CLEAR_LEAN = 0.30
-BAND_MASS_MIN = 0.60
 OFFBAND_MAX = 0.25
 
 RANK = {"ACHA": 0, "D3": 1, "D1": 2}
@@ -191,9 +190,11 @@ def classify(proba_row, classes):
     order = np.argsort(proba_row)[::-1]
     t1, t2 = classes[order[0]], classes[order[1]]
     p1, p2 = proba_row[order[0]], proba_row[order[1]]
-    gap, band_mass = p1 - p2, p1 + p2
+    gap = p1 - p2
     pair = {t1, t2}
-    if pair == {"D1", "ACHA"} or band_mass < BAND_MASS_MIN or (1 - band_mass) > OFFBAND_MAX:
+    # With three classes the top two always hold at least 2/3, so the only
+    # off-band check needed is the third class's share.
+    if pair == {"D1", "ACHA"} or (1 - p1 - p2) > OFFBAND_MAX:
         return "guard", t1, t2, gap
     band = "1" if pair == {"D1", "D3"} else "2"
     if gap < TOSS_UP:
@@ -203,6 +204,21 @@ def classify(proba_row, classes):
     else:
         sub = "c"
     return band + sub, t1, t2, gap
+
+
+def target_division(tier):
+    """The division a player's next step points toward."""
+    return "D1" if tier in ("1a", "1b", "1c") else "D3"
+
+
+def next_step_feature(shap_row, art, tier, t1, gap, strength):
+    """The feature behind the player's next step. Shared by the written read
+    and the results-page facts so the two can never give different advice."""
+    if tier == "2c" and gap >= CLEAR_LEAN:   # clear ACHA lean: growth-only advice
+        return (barrier_toward(shap_row, art, "D3", exclude=strength, effort_only=True)
+                or genuine_strength(shap_row, art, t1, exclude=strength))
+    return (barrier_toward(shap_row, art, target_division(tier), exclude=strength)
+            or barrier_toward(shap_row, art, t1, exclude=strength))
 
 
 def tag(f, fv):
@@ -266,17 +282,14 @@ def generate_player_report(shap_row, fv, proba_row, art):
                  "many players who want to keep competing while they study. It's a path to be genuinely "
                  "excited about, not a fallback.")
 
+    lf = next_step_feature(shap_row, art, tier, t1, gap, strength)
     if tier == "2c" and clear:
-        lf = (barrier_toward(shap_row, art, "D3", exclude=strength, effort_only=True)
-              or genuine_strength(shap_row, art, t1, exclude=strength))
         if lf:
             S.append(f"Wherever you end up playing, one thing worth keeping front and center is "
                      f"{lever_phrase(lf)} \u2014 that's what keeps you developing and competing at your best, "
                      f"whichever program you land with.")
     else:
-        target = "D1" if tier in ("1a", "1b", "1c") else "D3"
-        lf = (barrier_toward(shap_row, art, target, exclude=strength)
-              or barrier_toward(shap_row, art, t1, exclude=strength))
+        target = target_division(tier)
         if lf:
             if tier in ("1a", "2a"):
                 S.append(f"Rather than treating this as one-or-the-other, the more useful question is how to "
