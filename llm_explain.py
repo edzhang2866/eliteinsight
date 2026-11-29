@@ -40,8 +40,12 @@ from pathlib import Path
 from explain import (CLEAR_LEAN, PATHWAY, PLACEMENT, classify, genuine_strength,
                      lever_phrase, next_step_feature, target_division)
 
-MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
-LLM_TIMEOUT_S = 10.0          # hard cap so total response stays under 5 s
+# Qwen2.5-7B was dropped by every Hugging Face provider in Nov 2026. The 72B
+# model (same family, so the prompts and checks still fit) passed 20/20 sample
+# reads in a side-by-side test. provider="auto" lets Hugging Face route to any
+# provider that serves it, so one provider dropping it no longer breaks the app.
+MODEL_ID = "Qwen/Qwen2.5-72B-Instruct"
+LLM_TIMEOUT_S = 10.0          # hard cap so a slow call falls back to the template
 MAX_NEW_TOKENS = 230         # 3-5 sentences; keeps generation fast
 
 TIER_FIT = {
@@ -83,7 +87,7 @@ def get_llm_client():
         pass
     if not token:
         return None
-    return InferenceClient(model=MODEL_ID, provider="featherless-ai",
+    return InferenceClient(model=MODEL_ID, provider="auto",
                            token=token, timeout=LLM_TIMEOUT_S)
 
 
