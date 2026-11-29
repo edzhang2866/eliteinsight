@@ -179,3 +179,45 @@ def test_every_model_feature_has_a_label():
     for col in ("ForwardPos", "Shoots", "Nation", "Birth_Country"):
         for code in art["categorical_options"][col]:
             assert app._shown(code) not in ("C", "F", "W", "L", "R", "CAN", "RUS", "NAN")
+
+
+# ---------------------------------------------------------------------------
+# Chat follow-up suggestions and the developer view
+# ---------------------------------------------------------------------------
+
+def _chat(*questions):
+    out = []
+    for q in questions:
+        out += [{"role": "user", "content": q}, {"role": "assistant", "content": "ok."}]
+    return out
+
+
+def test_two_follow_ups_one_on_topic_one_new_and_never_repeated():
+    import app
+    picks = app.follow_up_suggestions(_chat("How can I improve my chances?"))
+    assert picks == ["What should I work on first?", "What does this pathway mean?"]
+    picks = app.follow_up_suggestions(_chat("Can I play in college?"))       # typed question
+    assert len(picks) == 2 and picks[0] in app.GENERAL_FOLLOW_UPS
+    every = [q for qs in app.FOLLOW_UPS.values() for q in qs] + app.SUGGESTED_QUESTIONS
+    asked = _chat(*every)
+    assert all(q not in every for q in app.follow_up_suggestions(asked))     # nothing repeats
+
+
+def dev_check(**secrets):
+    at = AppTest.from_string("import streamlit as st\nimport app\nst.write(f'DEV={app._is_dev()}')",
+                             default_timeout=120)
+    for k, v in secrets.items():
+        at.secrets[k] = v
+    return at
+
+
+def test_dev_mode_secret_does_not_show_developer_detail_on_the_public_app():
+    at = dev_check(DEV_MODE=True).run()           # AppTest is not opened on localhost
+    assert any(m.value == "DEV=False" for m in at.markdown)
+
+
+def test_dev_key_link_still_works_for_the_developer():
+    at = dev_check(DEV_KEY="s3cret")
+    at.query_params["dev"] = "s3cret"
+    at = at.run()
+    assert any(m.value == "DEV=True" for m in at.markdown)

@@ -55,11 +55,22 @@ def get_client():
     return get_llm_client()
 
 
+def _is_local():
+    """True only when the app is opened on this computer (localhost)."""
+    try:
+        from urllib.parse import urlparse
+        return urlparse(st.context.url or "").hostname in ("localhost", "127.0.0.1", "::1")
+    except Exception:
+        return False
+
+
 def _is_dev():
-    """Developer view: DEV_MODE secret (local PC), a DEV_KEY passed in the URL
-    (?dev=...), or a logged-in viewer whose email matches DEV_EMAIL."""
+    """Developer view: DEV_MODE secret (honored only on localhost, so copying
+    it into the cloud secrets can never show it to the public), a DEV_KEY
+    passed in the URL (?dev=...), or a logged-in viewer whose email matches
+    DEV_EMAIL."""
     try:  # st.secrets raises when no secrets file exists at all (e.g. a fresh laptop)
-        if st.secrets.get("DEV_MODE", False):
+        if st.secrets.get("DEV_MODE", False) and _is_local():
             return True
         dev_key = st.secrets.get("DEV_KEY", "")
         if dev_key and st.query_params.get("dev") == dev_key:
@@ -155,6 +166,37 @@ SUGGESTED_QUESTIONS = [
     "What leagues should I target next?",
     "What should I focus on over the next year?",
 ]
+# Follow-ups offered after an answer, keyed by the question just asked.
+# Typed questions (not in this map) get the GENERAL ones.
+FOLLOW_UPS = {
+    "What does this pathway mean?": ["What do players on this pathway usually do next?",
+                                     "How is ACHA different from NCAA hockey?"],
+    "How can I improve my chances?": ["What should I work on first?",
+                                      "What should I talk to my coach about?"],
+    "What leagues should I target next?": ["How do I know if I'm ready for a higher league?",
+                                           "Should I stay with my current team?"],
+    "What should I focus on over the next year?": ["How can I track my progress this season?",
+                                                   "What is the biggest thing holding my profile back?"],
+}
+GENERAL_FOLLOW_UPS = ["What are my biggest strengths?",
+                      "What is the biggest thing holding my profile back?"]
+N_FOLLOW_UPS = 2
+
+
+def follow_up_suggestions(chat):
+    """Two questions to offer after an answer: one that follows on from the
+    last question, and one new topic from the starter list. Never repeats a
+    question already asked."""
+    asked = {m["content"] for m in chat if m["role"] == "user"}
+    last = next((m["content"] for m in reversed(chat) if m["role"] == "user"), None)
+    follow = [q for q in FOLLOW_UPS.get(last, GENERAL_FOLLOW_UPS) if q not in asked]
+    new = [q for q in SUGGESTED_QUESTIONS if q not in asked]
+    spare = [q for qs in [*FOLLOW_UPS.values(), GENERAL_FOLLOW_UPS] for q in qs if q not in asked]
+    picks = []
+    for q in follow[:1] + new[:1] + follow[1:] + new[1:] + spare:
+        if q not in picks:
+            picks.append(q)
+    return picks[:N_FOLLOW_UPS]
 # Each chat question is a call to the AI service and uses your Hugging Face credit.
 MAX_QUESTIONS = 20
 MAX_QUESTION_CHARS = 500
@@ -612,6 +654,12 @@ def results_page():
     for m in st.session_state.chat:
         with st.chat_message(m["role"]):
             st.write(m["content"])
+    if st.session_state.chat and not out_of_questions:
+        turn = len(st.session_state.chat)  # new keys each turn, so old clicks don't repeat
+        fc = st.columns(N_FOLLOW_UPS)
+        for i, q in enumerate(follow_up_suggestions(st.session_state.chat)):
+            if fc[i].button(q, key=f"fq{turn}_{i}", use_container_width=True):
+                st.session_state.pending_q = q
     # Inside a container the chat box renders inline. A top-level st.chat_input is
     # pinned to the bottom and makes Streamlit auto-scroll the page to the bottom.
     if out_of_questions:
